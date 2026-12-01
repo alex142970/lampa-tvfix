@@ -1,25 +1,40 @@
 /**
- * Lampa TV-fix — принудительно включает режим телевизора,
- * если Lampa не распознала устройство (Platform.get() == '' / "noname").
+ * Lampa TV-fix — принудительно включает режим телевизора, если Lampa
+ * не распознала Apple TV (Platform.get() == '' / "noname").
  *
- * Симптомы, которые лечит:
- *   - не подсвечиваются активные пункты меню (нет класса .focus);
- *   - стрелки/ОК на пульте «не переключают» разделы;
- *   - в заголовке консоли нет приставки «· Apple_tv» (или другой платформы).
+ * Причина бага в Lampa 3.4.9: platform='apple_tv' ставится только если в UA есть
+ * "ipad" И вьюпорт ровно 1920x1080 (src/core/platform.js). На 720p-вьюпорте
+ * (Apple TV HD и др.) платформа пустая, а класс .focus в Controller.focus()
+ * навешивается только внутри if (Platform.screen('tv')) — поэтому нет подсветки,
+ * а DeviceInput.canClick() режет нажатия.
  *
- * Подключение: Настройки -> Расширения -> добавить плагин по URL
- *              (файл должен отдаваться с Content-Type: application/javascript по https).
+ * Плагин правит Storage('platform'), чтобы согласованно работали Platform.tv(),
+ * Platform.screen('tv') и Platform.is('apple_tv'), плюс подстраховывается
+ * переопределением функций и восстановлением pointer-events.
  */
 (function () {
+    if (window.__lampa_tvfix) return
+
+    window.__lampa_tvfix = true
+
     function patch() {
-        if (!window.Lampa || !window.Lampa.Platform) return
+        if (!window.Lampa || !window.Lampa.Platform || !window.Lampa.Storage) {
+            return false
+        }
 
         var P = window.Lampa.Platform
         var S = window.Lampa.Storage
 
-        // 1. Убеждаем Lampa, что это телевизор.
-        //    Controller.focus() ставит класс .focus только при Platform.screen('tv') === true,
-        //    а DeviceInput.canClick() пускает клики только на tv()/browser/desktop/touch.
+        // 1. Главное: сообщаем приложению платформу. tv() читает Storage,
+        //    поэтому одного этого достаточно, чтобы screen('tv') стал true.
+        S.set('platform', 'apple_tv', true)
+        S.set('native', true, true)
+
+        // 2. Навигация пультом, без мобильного режима
+        S.set('is_true_mobile', false, true)
+        S.set('navigation_type', 'controll', true)
+
+        // 3. Страховка: переопределяем функции напрямую
         P.tv = function () { return true }
 
         P.screen = function (need) {
@@ -29,12 +44,7 @@
             return false
         }
 
-        // 2. Навигация пультом (третий аргумент true = не дёргать слушатель,
-        //    иначе device_input.js перезагрузит страницу).
-        S.set('is_true_mobile', false, true)
-        S.set('navigation_type', 'controll', true)
-
-        // 3. Приводим классы body к тому виду, какой был бы при нормальном определении.
+        // 4. Классы body, которые успели выставиться при старте
         var body = document.body
 
         body.classList.remove(
@@ -43,7 +53,22 @@
         )
         body.classList.add('platform--apple_tv')
 
-        // 4. Заставляем приложение заново применить фокус к текущему экрану.
+        // 5. HoverSwitcher глушит pointer-events после первого нажатия пульта
+        //    (src/core/switcher.js). Возвращаем кликам возможность попадать в элементы.
+        function restorePointer() {
+            var styles = document.head.querySelectorAll('style')
+
+            for (var i = 0; i < styles.length; i++) {
+                if ((styles[i].textContent || '').trim() === '* { pointer-events: none !important; }') {
+                    styles[i].media = 'not all'
+                }
+            }
+        }
+
+        document.addEventListener('keydown', restorePointer, true)
+        restorePointer()
+
+        // 6. Заставляем приложение заново применить фокус
         var press = function (code) {
             var e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true })
 
@@ -53,23 +78,29 @@
             window.dispatchEvent(e)
         }
 
-        setTimeout(function () { press(40) }, 400) // вниз
-        setTimeout(function () { press(38) }, 800) // вверх
+        setTimeout(function () { press(40) }, 500)
+        setTimeout(function () { press(38) }, 900)
 
-        console.log('TV-fix', 'platform forced to tv mode')
+        console.log('TV-fix', 'tv mode forced, platform =', S.get('platform'))
+
+        return true
     }
 
-    if (window.appready) {
-        patch()
-    } else {
+    function start() {
+        if (patch()) return
+
+        var tries = 0
         var timer = setInterval(function () {
-            if (window.appready) {
-                clearInterval(timer)
-                patch()
-            }
-        }, 250)
+            tries++
 
-        // страховка, если appready так и не придёт
-        setTimeout(function () { clearInterval(timer); patch() }, 15000)
+            if (patch() || tries > 40) clearInterval(timer)
+        }, 250)
     }
+
+    if (window.appready) start()
+    else window.Lampa && window.Lampa.Listener
+        ? window.Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') start()
+        })
+        : setTimeout(start, 3000)
 })()
